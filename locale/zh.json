@@ -1,0 +1,10 @@
+{
+  "name": "dsh-del-msg",
+  "displayName": "删除消息",
+  "description": "把一段对话从模型可见上下文中删除，并在专用视图中核对结果。",
+  "meta": {
+    "title": "删除消息",
+    "description": "通过专用 Conversation View 把一段对话从模型可见上下文中删除。",
+    "detail": "提供「删除消息」Conversation View 与 /del-msg 会话命令。在视图中选中一段连续的消息，插件会以表面替换（surface replace）把它从模型可见面遮蔽；会话日志本身是只追加的，原始事件仍留在磁盘上，fork 出来的会话依然能看到它们。"
+  }
+}
