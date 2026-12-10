@@ -65,9 +65,11 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * Replay the client event window through the canonical surface rules.
+     * Replay the client event window through the canonical surface rules, then
+     * derive the tool-pairing cut map the host uses to validate a deletion range.
      * @param entries - contiguous event-window entries, oldest first.
-     * @returns visible node seqs, their events, and tombstone sizes.
+     * @returns visible node seqs, their events, tombstone sizes, per-cut balance
+     * and the tool names still open at each cut.
      */
     function foldWindow(entries) {
       const nodes = []
@@ -97,7 +99,32 @@ window.__ModuleLoader__.load({
         }
         nodes.push(event.seq)
       }
-      return { nodes, events, tombstones }
+      // Mirror @deepseek-ai/dsh-compaction's surface counter: an assistant
+      // message opens one slot per tool-call block, a tool/result closes one.
+      const cuts = [true]
+      const openAt = [[]]
+      const open = []
+      let inflight = 0
+      for (const seq of nodes) {
+        const event = events.get(seq)
+        if (event && event.type === 'assistant/message') {
+          const content = event.data && event.data.message && event.data.message.content
+          if (Array.isArray(content)) {
+            for (const block of content) {
+              if (block && block.type === 'tool-call') {
+                open.push(typeof block.name === 'string' && block.name ? block.name : 'tool')
+                inflight += 1
+              }
+            }
+          }
+        } else if (event && event.type === 'tool/result' && open.length > 0) {
+          open.shift()
+          inflight = Math.max(0, inflight - 1)
+        }
+        cuts.push(inflight === 0)
+        openAt.push(open.slice())
+      }
+      return { nodes, events, tombstones, cuts, openAt }
     }
 
     const styles = {
@@ -129,6 +156,16 @@ window.__ModuleLoader__.load({
       },
       buttonDisabled: { opacity: 0.45, cursor: 'not-allowed' },
       notice: { padding: '6px 12px', fontSize: 12, opacity: 0.85, wordBreak: 'break-word' },
+      warning: {
+        margin: '6px 12px',
+        padding: '6px 10px',
+        fontSize: 12,
+        borderRadius: 6,
+        color: '#ffbf47',
+        border: '1px solid rgba(255, 191, 71, 0.45)',
+        background: 'rgba(255, 191, 71, 0.12)',
+        wordBreak: 'break-word',
+      },
       list: { flex: '1 1 auto', minHeight: 0, overflowY: 'auto', padding: '4px 8px 12px' },
       empty: { padding: 24, textAlign: 'center', opacity: 0.6 },
       rowBase: {
@@ -183,30 +220,62 @@ window.__ModuleLoader__.load({
       const folded = useMemo(() => foldWindow(entries), [entries])
 
       const pick = useCallback(seq => {
-        if (folded.tombstones.has(seq)) return
-        setStartSeq(current => {
-          if (current === null) {
-            setEndSeq(null)
-            return seq
-          }
-          if (seq === current) {
-            setEndSeq(null)
-            return null
-          }
-          if (seq < current) {
-            setEndSeq(null)
-            return seq
-          }
-          setEndSeq(seq)
-          return current
-        })
-      }, [folded])
+        const nodes = folded.nodes
+        const index = nodes.indexOf(seq)
+        if (index < 0 || folded.tombstones.has(seq)) return
+        if (index === 0) {
+          setNotice('会话头不可删除，请从它之后的消息开始选')
+          return
+        }
+        const startIndex = startSeq === null ? -1 : nodes.indexOf(startSeq)
+        if (startIndex < 0) {
+          setStartSeq(seq)
+          setEndSeq(null)
+          setNotice('')
+          return
+        }
+        if (index === startIndex) {
+          setStartSeq(null)
+          setEndSeq(null)
+          setNotice('')
+          return
+        }
+        if (index < startIndex) {
+          setStartSeq(seq)
+          setEndSeq(null)
+          setNotice('')
+          return
+        }
+        setEndSeq(seq)
+        setNotice('')
+      }, [folded, startSeq])
 
       const clearSelection = useCallback(() => {
         setStartSeq(null)
         setEndSeq(null)
         setNotice('')
       }, [])
+
+      const startIndex = startSeq === null ? -1 : folded.nodes.indexOf(startSeq)
+      const endIndex = startIndex < 0
+        ? -1
+        : endSeq === null
+          ? startIndex
+          : folded.nodes.indexOf(endSeq)
+      const rangeValid = startIndex >= 0 && endIndex >= startIndex
+      // Pre-flight the same invariants the host enforces, so an illegal range is
+      // refused here instead of surfacing as a failed command round-trip.
+      const blockers = []
+      if (rangeValid) {
+        if (startIndex === 0) blockers.push('会话头不可删除')
+        if (!folded.cuts[startIndex]) {
+          blockers.push('起点落在一组工具调用的中间（' + (folded.openAt[startIndex] || []).join('、') + ' 还没返回结果）')
+        }
+        if (!folded.cuts[endIndex + 1]) {
+          blockers.push('终点落在一组工具调用的中间（' + (folded.openAt[endIndex + 1] || []).join('、') + ' 还没返回结果）')
+        }
+      }
+      const canDelete = rangeValid && blockers.length === 0 && !busy
 
       const runDelete = useCallback(async () => {
         if (startSeq === null || busy) return
@@ -233,19 +302,13 @@ window.__ModuleLoader__.load({
         }
       }, [startSeq, endSeq, busy, sessionId])
 
-      const inRange = seq => {
-        if (startSeq === null) return false
-        const to = endSeq === null ? startSeq : endSeq
-        return seq >= startSeq && seq <= to
-      }
-
       const spanText = startSeq === null
         ? '未选择'
         : endSeq === null
           ? '起点 ' + startSeq
           : startSeq + ' → ' + endSeq
 
-      const rows = folded.nodes.map(seq => {
+      const rows = folded.nodes.map((seq, index) => {
         const tomb = folded.tombstones.get(seq)
         if (tomb !== undefined) {
           return h('div', {
@@ -258,12 +321,15 @@ window.__ModuleLoader__.load({
         }
         const event = folded.events.get(seq)
         if (!event) return null
-        const selected = inRange(seq)
+        const selectable = index > 0
+        const selected = rangeValid && index >= startIndex && index <= endIndex
         return h('div', {
           key: seq,
-          onClick: () => pick(seq),
+          onClick: selectable ? () => pick(seq) : undefined,
+          title: selectable ? undefined : '会话头不可删除',
           style: Object.assign({}, styles.rowBase, {
-            cursor: 'pointer',
+            cursor: selectable ? 'pointer' : 'not-allowed',
+            opacity: selectable ? 1 : 0.5,
             background: selected ? 'rgba(110, 150, 255, 0.18)' : 'transparent',
           }),
         },
@@ -278,12 +344,15 @@ window.__ModuleLoader__.load({
           h('span', { style: styles.grow }, '选择一段连续对话后删除；删除只影响模型可见上下文。'),
           h('span', { style: styles.selection }, spanText),
           h('button', {
-            style: Object.assign({}, styles.button, busy || startSeq === null ? styles.buttonDisabled : {}),
-            disabled: busy || startSeq === null,
+            style: Object.assign({}, styles.button, canDelete ? {} : styles.buttonDisabled),
+            disabled: !canDelete,
             onClick: runDelete,
           }, busy ? '删除中…' : '删除所选'),
           h('button', { style: styles.button, onClick: clearSelection }, '取消'),
         ),
+        blockers.length > 0
+          ? h('div', { style: styles.warning }, '无法删除：' + blockers.join('；'))
+          : null,
         notice ? h('div', { style: styles.notice }, notice) : null,
         hasMore
           ? h('div', { style: styles.notice }, '仅显示最近一段事件窗口，更早的历史未加载。')

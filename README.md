@@ -15,7 +15,9 @@ every original event.
 - **Delete Messages view** — a Conversation View that replays the session's own
   event window through the same surface rules the Host applies, lists exactly
   the visible nodes, and lets you select a contiguous range (click start, then
-  click end).
+  click end). It pre-flights every rule the surface enforces — the protected
+  system head and tool-call/tool-result balance — so an illegal range greys out
+  the delete button and states the reason instead of failing after the fact.
 - **`/del-msg <startSeq>:<endSeq>`** — the session command the view calls. It
   validates the range against the live surface, then appends the shielding
   event.
@@ -36,13 +38,17 @@ Then treat the bundle folder as durable: the profile references it by path.
 ## How deletion works
 
 1. The selected range must exist in the current surface and must not include
-   surface node 0 (the system prompt).
-2. The command appends one `user/message` with empty content, plus
+   surface node 0 (the system prompt). Node 0 is rendered unselectable.
+2. The range boundary must not split a tool call from its result. The command
+   recomputes the surface cut map and refuses a start that lands inside an open
+   call, or an end that leaves one open, naming which side is wrong.
+3. The command appends one `user/message` with empty content, plus
    `surfaceOp` and the full `sourceEventSeqs` of the shadowed nodes.
-3. The session surface applies the replacement atomically. If the range is not
+4. The session surface applies the replacement atomically. If the range is not
    contiguous, is unbalanced around a tool call, or would rewrite the system
-   head, the append is rejected and the session is left untouched.
-4. Derived history (`session.deriveMessages()`) no longer contains the range.
+   head, the append is rejected and the session is left untouched — the two
+   pre-flight checks above exist only to surface that reason earlier.
+5. Derived history (`session.deriveMessages()`) no longer contains the range.
    The empty prompt projects to nothing on the wire, so providers never see it.
 
 ## Scope and limits
