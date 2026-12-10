@@ -151,7 +151,8 @@ window.__ModuleLoader__.load({
      */
     function DelMsgView(props) {
       const sessionId = props && props.sessionId
-      const [revision, setRevision] = useState(0)
+      const [entries, setEntries] = useState([])
+      const [hasMore, setHasMore] = useState(false)
       const [startSeq, setStartSeq] = useState(null)
       const [endSeq, setEndSeq] = useState(null)
       const [busy, setBusy] = useState(false)
@@ -165,21 +166,21 @@ window.__ModuleLoader__.load({
       )
 
       useEffect(() => {
-        if (!binding || !binding.eventSource) return undefined
-        const unsubscribe = binding.eventSource.subscribe(() => {
-          setRevision(value => value + 1)
-        })
-        return unsubscribe
+        if (!binding || !binding.eventSource) {
+          setEntries([])
+          setHasMore(false)
+          return undefined
+        }
+        const sync = () => {
+          const snapshot = binding.eventSource.getSnapshot()
+          setEntries(snapshot && Array.isArray(snapshot.entries) ? snapshot.entries : [])
+          setHasMore(Boolean(snapshot && snapshot.hasMore))
+        }
+        sync()
+        return binding.eventSource.subscribe(sync)
       }, [binding])
 
-      const window = binding && binding.eventSource
-        ? binding.eventSource.getSnapshot()
-        : { entries: [], hasMore: false }
-      const folded = useMemo(
-        () => foldWindow(window.entries),
-        // eslint-disable-next-line react-hooks/exhaustive-deps
-        [window, revision],
-      )
+      const folded = useMemo(() => foldWindow(entries), [entries])
 
       const pick = useCallback(seq => {
         if (folded.tombstones.has(seq)) return
@@ -256,6 +257,7 @@ window.__ModuleLoader__.load({
           )
         }
         const event = folded.events.get(seq)
+        if (!event) return null
         const selected = inRange(seq)
         return h('div', {
           key: seq,
@@ -283,7 +285,7 @@ window.__ModuleLoader__.load({
           h('button', { style: styles.button, onClick: clearSelection }, '取消'),
         ),
         notice ? h('div', { style: styles.notice }, notice) : null,
-        window.hasMore
+        hasMore
           ? h('div', { style: styles.notice }, '仅显示最近一段事件窗口，更早的历史未加载。')
           : null,
         h('div', { style: styles.list }, rows.length > 0 ? rows : h('div', { style: styles.empty }, '没有可显示的对话。')),
@@ -292,7 +294,7 @@ window.__ModuleLoader__.load({
 
     /** Plugin definition. */
     return {
-      inject: ['slots', 'sessions', 'uiConversation', 'remote'],
+      inject: ['slots', 'sessions', 'uiConversation', 'remote.commands'],
       apply(ctx) {
         pluginCtx = ctx
         // A registered target is what makes the view selectable. The builder is

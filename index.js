@@ -92,7 +92,7 @@ function executeDelete(invocation) {
   try {
     const event = session.append(
       'user/message',
-      { role: 'user', content: [], source: { kind: 'user' } },
+      { role: 'user', content: [] },
       {
         surfaceOp: { op: 'replace', startSeq: start, endSeq: end },
         sourceEventSeqs: [...shadowed],
